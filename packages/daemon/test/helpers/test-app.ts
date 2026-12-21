@@ -480,5 +480,7 @@ export function createTestApp(
     podInstantiator, podBundleSourceResolver, db, tmuxAdapter: tmux,
     agentActivityStore,
     startupOrchestrator,
+    /** The deps object createApp was given, with what createApp itself set on it (index.ts reads those). */
+    deps: testAppDeps,
   };
 }
