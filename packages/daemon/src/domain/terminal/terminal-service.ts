@@ -1,5 +1,8 @@
 import type { ScopeViewError } from "./scope-task-terminal-view.js";
 import { pinnedTileAttachArgv, tileAttachArgv } from "./tile-attach.js";
+import { pinDriftState, parseWindowPinLine, seatTiles, WINDOW_PIN_FORMAT } from "./seat-pin-read.js";
+import { TmuxAdapter, type TmuxClientSize } from "../../adapters/tmux.js";
+import { execCommand } from "../../adapters/tmux-exec.js";
 import { shellQuote } from "../../adapters/shell-quote.js";
 import { parseTmuxViewerProof, TMUX_VIEWER_PROOF_OPTION, tmuxViewerCloseArgs, TMUX_VIEWER_OPTION_SNAPSHOT, TMUX_VIEWER_KEPT } from "./tmux-viewer-guard.js";
 import type { ViewerKey, ViewerResult } from "./herdr-viewer.js";
@@ -149,8 +152,28 @@ export interface TerminalStatusResult {
   providers: ProviderStatusReport[];
   tmux?: TmuxServerSelection;
   session?: string;
+  /** Every OpenRig-managed seat window with an OpenRig pin on the daemon's tmux server, with its
+   *  recorded pin's drift state against the comparable tiles. Present only when that server could
+   *  be read. */
+  pins?: SeatPinStatus[];
+  /** OpenRig-managed windows sized by hand (manual with no pin record) on the same server: counted, never reported as drift. */
+  handFixed?: number;
   error?: string;
   code?: string;
+}
+
+/** One seat window's recorded pin and its drift against the comparable tiles attached to it
+ *  (`rig terminal status --json`). `tile` is the comparable size when there is exactly one, and
+ *  null when the state is ambiguous or unknown; `focusFitted` says a tile's focus hook currently
+ *  fits the window (its size is that tile's, legitimately). */
+export interface SeatPinStatus {
+  session: string;
+  window: string;
+  pin: { width: number; height: number };
+  tile: { width: number; height: number } | null;
+  tiles: { writable: number; readOnly: number };
+  focusFitted: boolean;
+  state: "in-sync" | "drift" | "ambiguous" | "unknown";
 }
 
 export interface OpenAllRequest {
@@ -1130,6 +1153,68 @@ export class TerminalService {
     return result;
   }
 
+  /** Every OpenRig-managed seat window with an OpenRig pin on the daemon's tmux server, with
+   *  its drift state — strictly read-only: one `list-clients` and one `list-windows -a` per
+   *  status call, so every seat's tiles come from the same client sample, and a server that
+   *  vanishes between the two reads omits the report rather than reading as a detached seat.
+   *  Any failure omits the report: nothing in it may fail or delay the shared status response.
+   *  Hand-fixed windows are counted, never reported as drift. */
+  private async readSeatPins(): Promise<{ pins: SeatPinStatus[]; handFixed: number } | null> {
+    try {
+      const identities = await this.rigIdentities();
+      const inventory = await this.deps.listRigSeatsBatch?.(identities.map((rig) => rig.id));
+      // Only a tmux attachment's row names a managed tmux session; an external_cli seat's
+      // canonicalSessionName is not one, and admitting it would let an unrelated namesake
+      // window into the report (the same filter deriveViewMembers applies).
+      const managed = new Set([...(inventory?.values() ?? [])]
+        .flatMap((rows) => rows.filter((row) => row.attachmentType === "tmux").map((row) => row.tmuxSession))
+        .filter((session): session is string => typeof session === "string" && session !== ""));
+      // The adapter is the specified path for the client snapshot; its argvExec routes through
+      // runDaemonTmux, so an injected tmuxExec serves tests exactly as production's exec.
+      const adapter = new TmuxAdapter(execCommand, undefined, (argv) => this.runDaemonTmux(argv.slice(1)));
+      const clients = await adapter.listClientSizes();
+      const windows = (await this.runDaemonTmux(["list-windows", "-a", "-F", WINDOW_PIN_FORMAT]))
+        .split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "")
+        .map((line) => parseWindowPinLine(line)).filter((read): read is NonNullable<typeof read> => read !== null)
+        .filter((read) => managed.has(read.session));
+      const clientsBySession = new Map<string, TmuxClientSize[]>();
+      for (const client of clients) {
+        const list = clientsBySession.get(client.session) ?? [];
+        list.push(client);
+        clientsBySession.set(client.session, list);
+      }
+      let handFixed = 0;
+      const pins: SeatPinStatus[] = [];
+      for (const read of windows) {
+        if (read.handFixed) { handFixed += 1; continue; }
+        if (!read.pin) continue;
+        const tiles = seatTiles(clientsBySession.get(read.session) ?? [], read.statusLines);
+        const comparable = tiles.filter((tile) => tile.comparable && tile.size !== null);
+        const sizes = comparable.map((tile) => tile.size!);
+        const state = pinDriftState(read.pin, sizes);
+        const one = new Set(sizes.map(({ width, height }) => `${width}x${height}`));
+        const tile = one.size === 1 ? sizes[0]! : null;
+        pins.push({
+          session: read.session,
+          window: read.window,
+          pin: read.pin,
+          tile,
+          tiles: {
+            writable: tiles.filter((entry) => !entry.readOnly).length,
+            readOnly: tiles.filter((entry) => entry.readOnly).length,
+          },
+          // The focus marker outlives the client it fitted (a hung-up tile leaves it set), so the
+          // fit only counts while that client is still in the same sample that supplies the tiles.
+          focusFitted: read.focusedClient !== null && tiles.some((entry) => entry.name === read.focusedClient),
+          state,
+        });
+      }
+      return { pins, handFixed };
+    } catch {
+      return null;
+    }
+  }
+
   /** Provider availability + liveness (doctor). Unknown named provider → empty report for it. */
   async status(providerName?: string, session?: string, herdrApp?: HerdrAppTarget): Promise<TerminalStatusResult> {
     const tmux = daemonTmuxServerInfo();
@@ -1158,7 +1243,10 @@ export class TerminalService {
       }
       return { name, status: await p.status(), liveness: await p.liveness() };
     }));
-    return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}) };
+    // A provider-filtered call narrows the provider reports, so it narrows the pin report too;
+    // pins carry no provider to filter by, so a filtered call omits them (the doctor path is unfiltered).
+    const seatPins = providerName === undefined ? await this.readSeatPins() : null;
+    return { providers, following: this.following?.list() ?? [], ...(tmux ? { tmux } : {}), ...(seatPins ? { pins: seatPins.pins, handFixed: seatPins.handFixed } : {}) };
   }
 
   /** Resolve a view argument into composer-ready members (precedence in the file header). */
