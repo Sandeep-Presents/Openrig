@@ -273,8 +273,9 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         // Core's own name for the machine (hosts[].name, its configured name, else its hostname, else its rig; null when unknown),
         // first; then the entry note; then the tree's fallback (names.mjs pairedNameOf) where a page needs one. Two Cores on one box
         // share a hostname: they're told apart below.
-        // A Core name that's only the entry's own id (Core fell back to it) is no name: the note's name wins then (a machine
-        // read "Unnamed machine" though its note named it).
+        // machine-name.js (host.name, then hostname, then a single rig, then null) never falls back to the entry's id, so a
+        // Core name equal to it is a real name (#5104). On that collision the entry note still wins when one is written - an
+        // explicit display name beats a name that only mirrors the id; with no note the Core name itself shows (named, below).
         const coreName = typeof h.name === "string" ? h.name.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 60) : "";
         const name = coreName && coreName !== h.id ? coreName : nameOf(h.notes) ?? (coreName || null);
         // The same Core added twice (one address under two entries) is one machine: listed once, under its first entry.
@@ -284,7 +285,7 @@ export function createMachines({ now = Date.now, keepFile = null } = {}) {
         const link = h.transport === "reverse" && ["connected", "down", "refused", "never-connected"].includes(h.link?.state) ? { link: h.link.state } : {};
         if (h.transport === "reverse") given.add(h.id); else given.delete(h.id);
         const shown = nameFor({ id: h.id, name: name ?? undefined, unnamed: !name }, byMachine.get(h.id)?.value.agents, !!name);
-        const named = given.has(h.id) || shown !== h.id;
+        const named = given.has(h.id) || !!name || shown !== h.id;
         const ssh = sshOf(h.notes);
         seen.add(h.id); out.push({ id: h.id, name: named ? shown : UNNAMED_MACHINE, ...(named ? {} : { unnamed: true }), reach: h.status === "reachable" || h.status === "unreachable" ? h.status : "unknown", ...(page ? { page } : {}), ...(ssh ? { ssh } : {}), ...terminalOf(h), ...link,
           // The machine's own id as its network's directory names it (Core's machineId: the id it declared, learned or reports over its
