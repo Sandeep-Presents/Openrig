@@ -52,6 +52,45 @@ export const HELD_QUOTA_BYTES = 8 * 1024 * 1024;
 /** Senders whose held messages coalesce: not an unattributed sender, and not a watchdog (one reminder per job instead). */
 const coalescibleSender = (sender: string | null | undefined): sender is string => !!sender && sender !== "unknown" && sender !== WATCHDOG_SENDER;
 
+/** #5196: what became of a queue row's held wakes at a seat. Each wake points at its own row, so one folded into a later held
+ *  message from the same sender (#2430) leaves its row with a held result while nothing at the seat names it.
+ *  `held`: one of the row's wakes is still retained there, the one state that confirms a hold. `folded`: its newest was
+ *  coalesced into the held message `into`. `retired`: retired another way (by hand). `none`: no wake of the row is on record
+ *  there. `unknown`: the outbox couldn't be read. Only `held` is custody; the others leave the row's held result unconfirmed. */
+export type RowWakeAtSeat = { state: "held" } | { state: "folded"; into: string } | { state: "retired" } | { state: "none" } | { state: "unknown"; error: string };
+export function rowWakeAtSeat(db: Database.Database, qitemId: string, destinationSession: string): RowWakeAtSeat {
+  let rows: Array<{ delivery_state: string; retired_by: string | null; retirement_reason: string | null }>;
+  try {
+    rows = db.prepare(`SELECT delivery_state, retired_by, retirement_reason FROM outbox_entries
+      WHERE audit_pointer = ? AND destination_session = ? AND substr(outbox_id, 1, ?) = ? AND delivery_state IN ('retained', 'retired')
+      ORDER BY ts_dispatched DESC, rowid DESC`)
+      .all(qitemId, destinationSession, WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX) as typeof rows;
+  } catch (error) { return { state: "unknown", error: readError(error) }; }
+  if (rows.some(r => r.delivery_state === "retained")) return { state: "held" };
+  const newest = rows[0];
+  if (!newest) return { state: "none" };
+  if (newest.retired_by === COALESCE_ACTOR && newest.retirement_reason?.startsWith(COALESCED_INTO)) {
+    return { state: "folded", into: newest.retirement_reason.slice(COALESCED_INTO.length) };
+  }
+  return { state: "retired" };
+}
+const readError = (error: unknown) => (error instanceof Error ? error.message : String(error)).slice(0, 200);
+/** What to tell a reader about a row whose held result `seat` no longer confirms, or null while a wake of it is held there. */
+export function unheldWakeWords(at: RowWakeAtSeat, qitemId: string, seat: string): string | null {
+  if (at.state === "folded") return `its wake was folded into ${at.into}, a later held message from the same sender, so nothing held at ${seat} `
+    + `names ${qitemId}; it still waits there unclaimed (rig seat held-messages ${seat} lists it under foldedWakes; rig queue show ${qitemId})`;
+  if (at.state === "retired") return `its held wake was retired at ${seat}, and ${qitemId} still waits there unclaimed (rig queue show ${qitemId})`;
+  if (at.state === "none") return `no held wake for ${qitemId} is on record at ${seat}, so its hold isn't confirmed and it's treated as unclaimed `
+    + `work (rig queue show ${qitemId})`;
+  if (at.state === "unknown") return `whether a wake for ${qitemId} is still held at ${seat} couldn't be read (${at.error}), so it's treated as `
+    + `unclaimed work (rig queue show ${qitemId})`;
+  return null;
+}
+/** Whether a row's held result is confirmed by a wake still held at its seat. Missing or unreadable evidence isn't a hold:
+ *  the row stays eligible for the unclaimed-work backstop rather than certified held. */
+export const rowWakeStillHeld = (db: Database.Database, qitemId: string, destinationSession: string): boolean =>
+  rowWakeAtSeat(db, qitemId, destinationSession).state === "held";
+
 // Outcomes retain unresolved uncertainty. Wake recovery can claim failed/indeterminate
 // work again; it never steals a live sending claim or interprets unknown as unsent.
 // Startup marks abandoned sending claims indeterminate before the bounded recovery pass.
@@ -854,11 +893,44 @@ export class OutboxHandler {
     const rows = this.db.prepare(`SELECT * FROM outbox_entries
       WHERE delivery_state='retained' AND json_extract(guard_binding,'$.nodeId')=? ORDER BY ts_dispatched,outbox_id LIMIT ? OFFSET ?`)
       .all(nodeId, limit, offset) as OutboxEntryRow[];
+    const folded = this.foldedOpenWakes(nodeId, limit, offset);
     return { items: rows.map(r => {
       const entry = this.rowToEntry(r);
       const coalesced = this.coalescedFor(entry);
       return coalesced.length > 0 ? { ...entry, coalesced: { count: coalesced.length, outboxIds: coalesced } } : entry;
-    }), total, limit, offset, truncated: offset + rows.length < total };
+    }), total, limit, offset, truncated: offset + rows.length < total, ...folded };
+  }
+
+  /** #5196: queue wakes at this seat folded into a later held message from the same sender (#2430) whose rows are still
+   *  pending, unclaimed and waiting on the seat the wake was for. The held message they were folded into names only its own
+   *  row, and it may since have been read or retired, so each row is named here once, by its newest wake (the state
+   *  rowWakeAtSeat reads), paged with the held messages' own limit and offset. `foldedTotal` and `foldedTruncated` describe
+   *  this list; `total` and `truncated` stay the held messages' (the quota's). Read-only: these aren't held, take no quota
+   *  and are never delivered. A list that can't be read says so in `foldedWakesError`, never an empty list. */
+  private foldedOpenWakes(nodeId: string, limit: number, offset: number): { foldedWakes?: Array<{ outboxId: string; qitemId: string;
+    foldedInto: string; read: string }>; foldedTotal?: number; foldedTruncated?: boolean; foldedWakesError?: string } {
+    // From the pending, unclaimed rows (the row's wakes by its indexed audit pointer), each row's newest wake at its own seat.
+    const latest = `WITH latest AS (
+        SELECT e.outbox_id, e.audit_pointer, e.delivery_state, e.retired_by, e.retirement_reason, e.ts_dispatched, e.rowid AS rid,
+          ROW_NUMBER() OVER (PARTITION BY e.audit_pointer ORDER BY e.ts_dispatched DESC, e.rowid DESC) AS rn
+        FROM queue_items q JOIN outbox_entries e ON e.audit_pointer = q.qitem_id AND e.destination_session = q.destination_session
+        WHERE q.state = 'pending' AND q.claimed_at IS NULL AND substr(e.outbox_id, 1, ?) = ?
+          AND e.delivery_state IN ('retained', 'retired') AND json_extract(e.guard_binding, '$.nodeId') = ?)
+      SELECT outbox_id, audit_pointer, retirement_reason FROM latest l
+      WHERE rn = 1 AND delivery_state = 'retired' AND retired_by = ? AND substr(retirement_reason, 1, ?) = ?
+        AND NOT EXISTS (SELECT 1 FROM latest h WHERE h.audit_pointer = l.audit_pointer AND h.delivery_state = 'retained')`;
+    const args = [WAKE_INTENT_PREFIX.length, WAKE_INTENT_PREFIX, nodeId, COALESCE_ACTOR, COALESCED_INTO.length, COALESCED_INTO];
+    try {
+      const foldedTotal = (this.db.prepare(`SELECT COUNT(*) AS n FROM (${latest})`).get(...args) as { n: number }).n;
+      if (foldedTotal === 0) return {};
+      const rows = this.db.prepare(`${latest} ORDER BY ts_dispatched, rid LIMIT ? OFFSET ?`).all(...args, limit, offset) as
+        Array<{ outbox_id: string; audit_pointer: string; retirement_reason: string }>;
+      return { foldedWakes: rows.map(r => ({ outboxId: r.outbox_id, qitemId: r.audit_pointer,
+        foldedInto: r.retirement_reason.slice(COALESCED_INTO.length), read: `rig queue show ${r.audit_pointer}` })),
+        foldedTotal, foldedTruncated: offset + rows.length < foldedTotal };
+    } catch (error) {
+      return { foldedWakesError: `Folded queue wakes couldn't be read (${readError(error)}); rig queue list shows this seat's unclaimed work.` };
+    }
   }
 
   markDelivered(outboxId: string): OutboxEntry {
